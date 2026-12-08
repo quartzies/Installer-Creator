@@ -4,6 +4,7 @@ import subprocess
 import os
 import threading
 import tempfile
+import re
 
 CONFIG_FILE = "installer_config.txt"
 
@@ -62,6 +63,7 @@ typedef struct {{
     const char* name;
     int isStartMenu;
     const char* customIcon;
+    int iconIndex;
 }} ShortcutDef;
 
 const char* PROG_NAME = "{prog_name}";
@@ -71,6 +73,7 @@ int DO_REGISTER = {do_register};
 const char* PROG_PUB = "{prog_pub}";
 const char* PROG_VER = "{prog_ver}";
 const char* REG_ICON = "{reg_icon}";
+int REG_ICON_INDEX = {reg_icon_index};
 
 ShortcutDef SHORTCUTS[] = {{
 {shortcuts_array}
@@ -109,14 +112,27 @@ void ExtractResource(int id, const char* outPath) {{
     }}
 }}
 
-void CreateShortcut(const char* exePath, const char* linkPath, const char* iconPath) {{
+void ResolveIcon(const char* targetDir, const char* spec, char* out) {{
+    char expanded[MAX_PATH];
+    out[0] = '\\0';
+    if (!spec || !spec[0]) return;
+    ExpandEnvironmentStrings(spec, expanded, MAX_PATH);
+    if ((expanded[0] && expanded[1] == ':') || (expanded[0] == '\\\\' && expanded[1] == '\\\\')) {{
+        strcpy(out, expanded);
+        return;
+    }}
+    sprintf(out, "%s\\\\%s", targetDir, expanded);
+    if (GetFileAttributes(out) == INVALID_FILE_ATTRIBUTES) strcpy(out, expanded);
+}}
+
+void CreateShortcut(const char* exePath, const char* linkPath, const char* iconPath, int iconIndex) {{
     CoInitialize(NULL);
     IShellLink* psl;
     if (SUCCEEDED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLink, (LPVOID*)&psl))) {{
         psl->lpVtbl->SetPath(psl, exePath);
         
         if (iconPath && strlen(iconPath) > 0) {{
-            psl->lpVtbl->SetIconLocation(psl, iconPath, 0); 
+            psl->lpVtbl->SetIconLocation(psl, iconPath, iconIndex); 
         }}
 
         IPersistFile* ppf;
@@ -200,12 +216,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
             char fullExePath[MAX_PATH];
             sprintf(fullExePath, "%s\\\\%s", targetDir, SHORTCUTS[i].target);
             
-            char fullIconPath[MAX_PATH] = "";
-            if (strlen(SHORTCUTS[i].customIcon) > 0) {{
-                sprintf(fullIconPath, "%s\\\\%s", targetDir, SHORTCUTS[i].customIcon);
-            }}
+            char fullIconPath[MAX_PATH];
+            ResolveIcon(targetDir, SHORTCUTS[i].customIcon, fullIconPath);
             
-            CreateShortcut(fullExePath, linkPath, fullIconPath);
+            CreateShortcut(fullExePath, linkPath, fullIconPath, SHORTCUTS[i].iconIndex);
         }}
     }}
 
@@ -227,8 +241,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
             RegSetValueEx(hKey, "InstallLocation", 0, REG_SZ, (const BYTE*)targetDir, strlen(targetDir) + 1);
             
             if (strlen(REG_ICON) > 0) {{
-                char fullRegIcon[MAX_PATH];
-                sprintf(fullRegIcon, "%s\\\\%s", targetDir, REG_ICON);
+                char resolvedIcon[MAX_PATH], fullRegIcon[MAX_PATH + 16];
+                ResolveIcon(targetDir, REG_ICON, resolvedIcon);
+                sprintf(fullRegIcon, "%s,%d", resolvedIcon, REG_ICON_INDEX);
                 RegSetValueEx(hKey, "DisplayIcon", 0, REG_SZ, (const BYTE*)fullRegIcon, strlen(fullRegIcon) + 1);
             }}
             
@@ -306,6 +321,26 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 }}
 """
 
+def parse_icon_spec(spec):
+    spec = spec.strip().strip('"')
+    if not spec:
+        return "", 0
+    if re.fullmatch(r"-?\d+", spec):
+        return "shell32.dll", int(spec)
+    m = re.fullmatch(r"(.+?)\s*,\s*(-?\d+)", spec)
+    if m:
+        return m.group(1).strip().strip('"'), int(m.group(2))
+    return spec, 0
+
+
+ICON_HELP = (
+    "Icon location. Usable forms:\n"
+    "executable.exe (root) or assets/icon.ico (relative path in the 7z)\n"
+    "executable.exe,2 (position 2 of executable)\n"
+    "shell32.dll,-154 (negative numbers are a resource ID)\n"
+    "-154 or 154 (shell32.dll icons. negative = ID, positive = position)"
+)
+
 shortcut_rows = []
 
 def add_shortcut_row(target="", name="", location="Desktop", icon_type="Default", icon_path=""):
@@ -338,7 +373,7 @@ def add_shortcut_row(target="", name="", location="Desktop", icon_type="Default"
     
     sc_icon_entry = tk.Entry(row_frame, width=10, textvariable=i_path_var, state="disabled")
     sc_icon_entry.pack(side="left", padx=2)
-    ToolTip(sc_icon_entry, "Relative path in 7z, e.g., 'game.exe' or 'assets\\icon.ico'")
+    ToolTip(sc_icon_entry, ICON_HELP)
     
     toggle_sc_icon()
 
@@ -449,14 +484,16 @@ def start_compile():
         t = row["target"].get().strip().replace("\\", "\\\\")
         n = row["name"].get().strip()
         is_sm = 1 if row["loc"].get() == "Start Menu" else 0
-        i_val = row["i_path"].get().strip().replace("\\", "\\\\") if row["i_type"].get() == "Custom" else ""
+        icon_file, icon_idx = parse_icon_spec(row["i_path"].get()) if row["i_type"].get() == "Custom" else ("", 0)
+        i_val = icon_file.replace("\\", "\\\\")
         
         if t and n:
-            sc_items.append(f'    {{"{t}", "{n}", {is_sm}, "{i_val}"}}')
+            sc_items.append(f'    {{"{t}", "{n}", {is_sm}, "{i_val}", {icon_idx}}}')
             
     shortcuts_array = ",\n".join(sc_items)
     
-    reg_icon_val = reg_icon_path_var.get().strip().replace("\\", "\\\\") if reg_icon_var.get() == "Custom" else ""
+    reg_file, reg_idx = parse_icon_spec(reg_icon_path_var.get()) if reg_icon_var.get() == "Custom" else ("", 0)
+    reg_icon_val = reg_file.replace("\\", "\\\\")
 
     config = {
         "prog_name": prog_name,
@@ -466,6 +503,7 @@ def start_compile():
         "prog_pub": pub_var.get().strip(),
         "prog_ver": ver_var.get().strip(),
         "reg_icon": reg_icon_val,
+        "reg_icon_index": reg_idx,
         "icon_path": icon_var.get().strip() if include_icon_var.get() else "",
         "shortcuts_array": shortcuts_array,
         "shortcut_count": len(sc_items)
@@ -525,7 +563,10 @@ sevenzip_path_var.trace_add("write", save_config)
 install_type_var.trace_add("write", update_path_prefix)
 
 tk.Label(root, text="MinGW bin Path:").pack(pady=(5, 0))
-tk.Entry(root, width=70, textvariable=mingw_path_var).pack()
+frame_mingw = tk.Frame(root)
+tk.Entry(frame_mingw, width=60, textvariable=mingw_path_var).pack(side="left")
+tk.Button(frame_mingw, text="Browse", command=lambda: mingw_path_var.set(filedialog.askdirectory() or mingw_path_var.get())).pack(side="left", padx=5)
+frame_mingw.pack()
 
 frame_7z = tk.Frame(root)
 tk.Label(frame_7z, text="7-Zip Path (7zr.exe):").pack(side="left")
@@ -560,7 +601,7 @@ reg_icon_menu.config(state="disabled")
 reg_icon_menu.pack(side="left")
 reg_icon_entry = tk.Entry(frame_reg_icon, width=15, textvariable=reg_icon_path_var, state="disabled")
 reg_icon_entry.pack(side="left", padx=5)
-ToolTip(reg_icon_entry, "Relative path to .exe or .ico inside the 7z archive")
+ToolTip(reg_icon_entry, ICON_HELP)
 frame_reg_icon.grid(row=2, column=1, sticky="w", pady=2)
 
 frame_reg.pack()
